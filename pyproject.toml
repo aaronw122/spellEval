@@ -1,0 +1,10 @@
+[project]
+name = "spelleval"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.6.0",
+    "datasets>=5.1.0",
+    "swebench>=5.0.2",
+]

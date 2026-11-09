@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Eval artifacts (agent repos, trajectories, harness logs)
+runs/
+results/smoke/
+results/logs/
+logs/
+scratch.noindex/
