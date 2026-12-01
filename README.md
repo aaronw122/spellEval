@@ -1,6 +1,9 @@
 # spellEval: do sloppy prompts make coding agents worse?
 
-People rarely type prompts carefully. They make typos, or they dictate by voice and ramble ("uh, so like, the thing is…"). This eval checks whether that changes how well a coding agent solves real GitHub issues.
+these days prompting by voice is so popular. but i was wondering, does doing a brain dump where you say "um" and "like" a lot, or misspell things, mess up your favorite agents ability to get shit done? 
+
+well, after some extensive testing, turns out there is no discernible difference in performance across prompts with perfect vs mispelled words. 
+
 
 ## Setup
 
