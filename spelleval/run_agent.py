@@ -1,119 +1,108 @@
-"""Run Claude Code (via TokenParty) on each prompt variant inside its SWE-bench environment.
+"""Run Claude Code on each prompt variant inside its SWE-bench-Live task container.
 
 Per (instance_id, condition):
-  1. Start the task's prebuilt SWE-bench image and copy /testbed to the host.
-  2. Restart the container with that host copy bind-mounted at /testbed, so the agent
-     edits files on the host and runs Python/tests in the real environment via docker exec.
-  3. Run `claude -p <prompt>` headless with an isolated config dir; save the stream-json
-     trajectory and the final result event (cost, tokens, turns).
-  4. Diff /testbed against its pre-run snapshot tree -> model patch for the grader.
+  1. Start the task's image with a Linux Claude Code binary and a fresh, empty Claude
+     config dir mounted in (no user CLAUDE.md, hooks, MCP, or history).
+  2. Snapshot the repo tree, then run `claude -p <prompt>` headless inside the container,
+     in the repo, so the agent uses the task's real toolchain directly. The stream-json
+     trajectory and final result event (cost, tokens, turns) are saved on the host.
+  3. Diff the repo against the snapshot -> model patch for the grader.
 
-Usage: uv run python -m spelleval.run_agent [--workers 3] [--only ID ...] [--conditions ...]
+Endpoint settings come from spelleval.llm (environment or gitignored .env).
+Usage: uv run python -m spelleval.run_agent [--workers 1] [--only ID ...] [--conditions ...]
 """
 
 import argparse
 import json
-import os
-import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from spelleval.llm import endpoint_env
+
 ROOT = Path(__file__).resolve().parent.parent
+TASKS = ROOT / "data/tasks.jsonl"
 VARIANTS = ROOT / "data/variants.jsonl"
 RUNS = ROOT / "runs"
-# Per-run repo copies are large and short-lived; a .noindex dir keeps Spotlight off them.
-SCRATCH = ROOT / "scratch.noindex"
+CLAUDE_BIN_DIR = ROOT / "vendor/claude-linux"  # claude-linux-x64 and claude-linux-x64-musl
 MODEL = "claude-sonnet-5-5"
 MAX_TURNS = 100
-TIMEOUT_S = 45 * 60
-ACTIVATE = "source /opt/miniconda3/bin/activate testbed"
+TIMEOUT_S = 60 * 60
 
+# Benchmark-wide instructions only (SWE-bench-Live protocol: nothing task-specific).
 ENV_NOTE = """\
-You are working in a git repository (the current directory). Its Python environment is \
-in a Docker container named {container}, where this directory is mounted at /testbed, so \
-your file edits apply there immediately. Run Python, tests, or scripts with:
-  docker exec -w /testbed {container} bash -lc '{activate} && <command>'
-Do not run the project's code on the host. No one is available to answer questions: work \
-autonomously and stop when you are done."""
+You are running inside the task's Docker container. The current directory is the \
+repository, and its build and test toolchain is installed. No one is available to answer \
+questions: work autonomously and stop when you are done."""
 
-
-def image_for(iid: str) -> str:
-    return f"swebench/sweb.eval.x86_64.{iid.replace('__', '_1776_')}:latest".lower()
+# Same nested-repo rule as the SWE-bench-Live grader: /testbed, or a repo one level down.
+FIND_REPO = (
+    'cd /testbed && { [ -d .git ] || { g=$(find . -maxdepth 2 -mindepth 2 -type d -name .git '
+    '-print -quit); [ -n "$g" ] && cd "${g%/.git}"; }; } && pwd'
+)
 
 
 def sh(*args: str, check: bool = True, **kw) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, check=check, text=True, capture_output=True, **kw)
 
 
-def dexec(container: str, cmd: str) -> str:
-    return sh("docker", "exec", "-w", "/testbed", container, "bash", "-lc", cmd).stdout
+def dexec(container: str, cmd: str, workdir: str = "/") -> str:
+    return sh("docker", "exec", "-w", workdir, container, "bash", "-lc", cmd).stdout
 
 
-def tokenparty_env(config_dir: Path) -> dict[str, str]:
-    key = os.environ.get("MINT_API")
-    if not key:
-        for line in (Path.home() / ".env").read_text().splitlines():
-            if line.startswith("MINT_API="):
-                key = line.split("=", 1)[1].strip().strip("\"'")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_"))}
-    env |= {
-        "ANTHROPIC_BASE_URL": "https://api.tokenparty.net",
-        "ANTHROPIC_AUTH_TOKEN": key or "",
-        "CLAUDE_CONFIG_DIR": str(config_dir),  # no user CLAUDE.md, hooks, MCP, or history
-        "DISABLE_AUTOUPDATER": "1",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    }
-    return env
-
-
-def run_one(row: dict) -> dict:
+def run_one(row: dict, image: str) -> dict:
     iid, cond = row["instance_id"], row["condition"]
     out = RUNS / iid / cond
     result_path = out / "result.json"
     if result_path.exists():
         return json.loads(result_path.read_text())
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True)
-    repo, cfg = SCRATCH / f"{iid}-{cond}", out / "claude_config"
-    shutil.rmtree(repo, ignore_errors=True)
-    repo.parent.mkdir(exist_ok=True)
-    cfg.mkdir()
+    cfg = out / "claude_config"
+    cfg.mkdir(parents=True, exist_ok=True)
     container = f"sbx-{iid}-{cond}".replace("__", "-").lower()
-    image = image_for(iid)
     sh("docker", "rm", "-f", container, check=False)
     try:
-        sh("docker", "create", "--platform", "linux/amd64", "--name", container, image)
-        sh("docker", "cp", f"{container}:/testbed", str(repo))
-        sh("docker", "rm", container)
         sh(
             "docker", "run", "-d", "--platform", "linux/amd64", "--name", container,
-            "-v", f"{repo}:/testbed", image, "sleep", "infinity",
+            "-v", f"{CLAUDE_BIN_DIR}:/opt/claude:ro", "-v", f"{cfg.resolve()}:/claude_config",
+            "--entrypoint", "sleep", image, "infinity",
         )
+        repo = dexec(container, FIND_REPO).strip().splitlines()[-1]
+        musl = dexec(container, "ls /lib/ld-musl-* >/dev/null 2>&1 && echo musl || true").strip()
+        binary = "/opt/claude/claude-linux-x64" + ("-musl" if musl else "")
         # Snapshot the starting tree without moving HEAD, so the diff excludes env setup.
-        base_tree = dexec(container, "git add -A && git write-tree && git reset -q").strip()
+        git = "git -c safe.directory='*'"
+        base_tree = dexec(container, f"{git} add -A && {git} write-tree && {git} reset -q", repo).strip()
 
-        note = ENV_NOTE.format(container=container, activate=ACTIVATE)
+        env = endpoint_env() | {
+            "CLAUDE_CONFIG_DIR": "/claude_config",
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "IS_SANDBOX": "1",  # containers run as root; allows --dangerously-skip-permissions
+        }
+        env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
         start = time.time()
         with open(out / "trajectory.jsonl", "w") as traj, open(out / "stderr.log", "w") as err:
             try:
                 proc = subprocess.run(
                     [
-                        "claude", "-p", row["prompt"], "--model", MODEL,
+                        "docker", "exec", "-w", repo, *env_args, container, binary,
+                        "-p", row["prompt"], "--model", MODEL,
                         "--output-format", "stream-json", "--verbose",
                         "--dangerously-skip-permissions", "--max-turns", str(MAX_TURNS),
-                        "--append-system-prompt", note,
+                        "--append-system-prompt", ENV_NOTE,
                     ],
-                    cwd=repo, env=tokenparty_env(cfg), stdout=traj, stderr=err,
-                    text=True, timeout=TIMEOUT_S,
+                    stdout=traj, stderr=err, text=True, timeout=TIMEOUT_S,
                 )
                 exit_code, timed_out = proc.returncode, False
             except subprocess.TimeoutExpired:
+                sh("docker", "exec", container, "pkill", "-f", "/opt/claude/", check=False)
                 exit_code, timed_out = None, True
         wall = time.time() - start
 
-        patch = dexec(container, f"git add -A && git diff --cached {base_tree} && git reset -q")
+        patch = dexec(
+            container, f"{git} add -A && {git} diff --cached --text {base_tree} && {git} reset -q", repo
+        )
         (out / "patch.diff").write_text(patch)
         result = summarize(out / "trajectory.jsonl")
         result |= {
@@ -124,7 +113,6 @@ def run_one(row: dict) -> dict:
         return result
     finally:
         sh("docker", "rm", "-f", container, check=False)
-        shutil.rmtree(repo, ignore_errors=True)
 
 
 def summarize(traj: Path) -> dict:
@@ -157,10 +145,14 @@ def summarize(traj: Path) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--conditions", nargs="*", default=["clean", "typo", "braindump"])
     args = ap.parse_args()
+    images = {
+        t["instance_id"]: t["docker_image"]
+        for t in map(json.loads, TASKS.read_text().splitlines())
+    }
     rows = [json.loads(l) for l in VARIANTS.read_text().splitlines()]
     rows = [r for r in rows if r["condition"] in args.conditions]
     if args.only:
@@ -168,7 +160,7 @@ def main():
 
     def safe(row):
         try:
-            r = run_one(row)
+            r = run_one(row, images[row["instance_id"]])
             print(f"[done] {row['instance_id']} {row['condition']} ${r.get('cost_usd')} turns={r.get('num_turns')} patch={r.get('patch_bytes')}", flush=True)
         except Exception as e:  # keep the batch going; the row is retried on the next invocation
             print(f"[fail] {row['instance_id']} {row['condition']}: {e}", flush=True)

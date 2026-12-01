@@ -15,3 +15,9 @@ results/smoke/
 results/logs/
 logs/
 scratch.noindex/
+archive/
+vendor/
+.env
+results/eval_*/
+results/*.log
+data/tasks.jsonl

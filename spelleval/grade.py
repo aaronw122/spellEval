@@ -1,9 +1,11 @@
-"""Grade agent patches with the SWE-bench harness and summarize per condition.
+"""Grade agent patches with the SWE-bench-Live harness and summarize per condition.
 
 Usage:
+  uv run python -m spelleval.grade --gold     # run reference patches: which tasks are valid here
   uv run python -m spelleval.grade            # grade every condition, then summarize
   uv run python -m spelleval.grade --summary  # summarize existing reports only
-Writes results/summary.md and results/per_task.csv.
+Writes results/summary.md and results/per_task.csv. When a gold run exists, only tasks
+whose reference patch passes on this machine are scored (as the SWE-bench-Live docs advise).
 """
 
 import argparse
@@ -11,56 +13,69 @@ import csv
 import json
 import statistics
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS, RESULTS = ROOT / "runs", ROOT / "results"
-DATASET = "SWE-bench/SWE-bench_Verified"
+TASKS = ROOT / "data/tasks.jsonl"
+HARNESS = ROOT / "vendor/SWE-bench-Live"  # cloned harness with its own .venv
 CONDITIONS = ["clean", "typo", "braindump"]
 
 
-def predictions(cond: str) -> Path:
-    rows = [
-        {"instance_id": d.parent.name, "model_name_or_path": cond, "model_patch": (d / "patch.diff").read_text()}
+def harness(patch_dir: str, out: Path, workers: int, ids: list[str] | None = None) -> None:
+    cmd = [
+        str(HARNESS / ".venv/bin/python"), "-m", "evaluation.evaluation",
+        "--dataset", str(TASKS), "--platform", "linux", "--patch_dir", patch_dir,
+        "--output_dir", str(out), "--workers", str(workers), "--overwrite", "0",
+    ]
+    if ids:
+        cmd += ["--instance_ids", *ids]
+    subprocess.run(cmd, check=True, cwd=HARNESS)
+
+
+def grade(cond: str, workers: int, ids: list[str] | None = None) -> None:
+    preds = {
+        d.parent.name: {"model_patch": (d / "patch.diff").read_text()}
         for d in sorted(RUNS.glob(f"*/{cond}"))
         if (d / "patch.diff").exists()
-    ]
-    path = RESULTS / f"preds_{cond}.jsonl"
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    return path
+    }
+    path = RESULTS / f"preds_{cond}.json"
+    path.write_text(json.dumps(preds))
+    todo = [i for i in (ids or preds) if i in preds]
+    if todo:
+        harness(str(path), RESULTS / f"eval_{cond}", workers, todo)
 
 
-def grade(cond: str, workers: int) -> None:
-    preds = predictions(cond)
-    ids = [json.loads(l)["instance_id"] for l in preds.read_text().splitlines()]
-    subprocess.run(
-        [
-            sys.executable, "-m", "swebench.harness.run_evaluation",
-            "-d", DATASET, "-p", str(preds), "-id", cond, "-i", *ids,
-            "--max_workers", str(workers), "--report_dir", str(RESULTS),
-        ],
-        check=True, cwd=RESULTS,
-    )
+def reports(name: str) -> dict[str, bool]:
+    """instance_id -> resolved, from per-task report.json files (results.json only holds the
+    last harness call, and we call it once per task)."""
+    out = {}
+    for f in (RESULTS / f"eval_{name}").glob("*/report.json"):
+        resolved = json.loads(f.read_text()).get("resolved")
+        if resolved is not None:
+            out[f.parent.name] = resolved
+    return out
 
 
-def resolved_ids(cond: str) -> set[str] | None:
-    reports = list(RESULTS.glob(f"{cond}.{cond}.json"))
-    if not reports:
-        return None
-    return set(json.loads(reports[0].read_text()).get("resolved_ids", []))
+def success_ids(name: str) -> set[str] | None:
+    graded = reports(name)
+    return {i for i, ok in graded.items() if ok} if graded else None
 
 
 def summarize() -> str:
+    valid = success_ids("gold")
     rows = []
     for cond in CONDITIONS:
-        resolved = resolved_ids(cond)
+        resolved = success_ids(cond)
         for f in sorted(RUNS.glob(f"*/{cond}/result.json")):
             r = json.loads(f.read_text())
+            if valid is not None and r["instance_id"] not in valid:
+                continue
             r["resolved"] = None if resolved is None else r["instance_id"] in resolved
             rows.append(r)
     if not rows:
         return "no results yet"
+    RESULTS.mkdir(exist_ok=True)
     with open(RESULTS / "per_task.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=sorted({k for r in rows for k in r}))
         w.writeheader()
@@ -105,6 +120,8 @@ def summarize() -> str:
             f"\n{cond} vs clean over {len(pairs)} paired tasks: {lost} solved only when clean, "
             f"{gained} solved only with {cond}."
         )
+    if valid is not None:
+        lines.append(f"\nScored only the {len(valid)} tasks whose reference patch passes on this machine.")
     text = "\n".join(lines)
     (RESULTS / "summary.md").write_text(text + "\n")
     return text
@@ -113,9 +130,14 @@ def summarize() -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--summary", action="store_true")
-    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--gold", action="store_true", help="run the reference patches only")
+    ap.add_argument("--only", nargs="*", help="instance ids (with --gold)")
+    ap.add_argument("--workers", type=int, default=1)
     args = ap.parse_args()
     RESULTS.mkdir(exist_ok=True)
+    if args.gold:
+        harness("gold", RESULTS / "eval_gold", args.workers, args.only)
+        return
     if not args.summary:
         for cond in CONDITIONS:
             grade(cond, args.workers)

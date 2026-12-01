@@ -1,68 +1,71 @@
 # spellEval: do sloppy prompts make coding agents worse?
 
-People rarely type prompts carefully. They make typos, or they dictate by voice and ramble ("uh, so like, the thing is…"). This eval checks whether that changes how well a coding agent does, using real GitHub issues from [SWE-bench Verified](https://www.swebench.com/).
+People rarely type prompts carefully. They make typos, or they dictate by voice and ramble ("uh, so like, the thing is…"). This eval checks whether that changes how well a coding agent solves real GitHub issues.
 
 ## Setup
 
-- **Tasks:** the first 100 tasks of SWE-bench Verified (78 django, 22 astropy).
-- **Agent:** Claude Code (headless) running `claude-sonnet-5-5`, with a blank config.
-- **Three versions of every task:**
+- **Benchmark:** [SWE-bench-Live](https://swe-bench-live.github.io/) MultiLang. We used all **223 English tasks created in Jul 2026 or later**, after the model's Jun 2026 training cutoff, so the agent cannot have seen the issues or their fixes. The tasks cover Rust, Java, C, C++, C# and JS across 55 repos.
+- **Agent:** Claude Code (headless) running `claude-sonnet-5-5`, with a blank config. It runs inside each task's container on Modal.
+- **Three versions of every task**, compared task by task:
   - **clean:** the original issue text.
-  - **typo:** typos modeled on one person's real typing habits, mined from about 2,400 of their prompts: swapped letters, shifted spaces, extra keys, dropped letters, run-together words, lowercase "i", missing apostrophes. Median 6 typos per task. Code, tracebacks, identifiers and paths are never changed.
-  - **braindump:** an LLM rewrites the issue as rambling voice dictation (fillers, restarts, hedges), using real dictated prompts as style examples. Every code block and identifier must survive word for word, and no fix may be added that the original didn't state.
-- **Grading:** the official SWE-bench harness, with 1 run per task per version (300 runs in total).
+  - **typo:** typos modeled on one developer's real typing habits: swapped letters, shifted spaces, extra keys, dropped letters, run-together words, lowercase "i", missing apostrophes. Code, identifiers and paths are never changed.
+  - **braindump:** an LLM rewrites the issue as rambling voice dictation (fillers, restarts, hedges). Every code block and identifier must survive word for word, and no fix may be added that the original didn't state.
+- **Grading:** SWE-bench-Live's scoring (`FAIL_TO_PASS` / `PASS_TO_PASS`), run in Modal sandboxes. It matches the official harness test for test on a reference task. Only tasks whose official fix passes in our environment are scored: **174 of 223**. Each version ran once per task, for 522 agent runs in total.
 
-Example prompts: [`results/samples.md`](results/samples.md)
+Example prompts: [`results/samples.md`](results/samples.md). Full tables: [`results/summary.md`](results/summary.md).
 
-## Results
+## Results (174 tasks, 49 repos)
 
 | Version | Solved | Total $ | Mean turns | Mean output tokens |
 |---|---|---|---|---|
-| clean | 85 / 100 | 6.96 | 5.5 | 1,246 |
-| typo | 87 / 100 | 7.39 | 5.9 | 1,416 |
-| braindump | 86 / 100 | 8.17 | 6.7 | 1,739 |
+| clean | 88 (51%) | 21.14 | 8.9 | 2,732 |
+| typo | 89 (51%) | 20.10 | 8.4 | 2,561 |
+| braindump | 95 (55%) | 28.27 | 11.4 | 3,917 |
 
-**Accuracy: no detectable difference.** Comparing each task across versions:
-- typo vs clean: 2 tasks solved only with clean, 4 only with typo.
-- braindump vs clean: 3 tasks solved only with clean, 4 only with braindump.
+**Accuracy: no meaningful difference.**
+- typo vs clean: 5 tasks solved only with clean, 6 only with typo (p = 1.0).
+- braindump vs clean: 6 solved only with clean, 13 only with braindump (p = 0.17). That gap comes almost entirely from one repo, httrack (braindump solved 13 of its 30 tasks vs 7 for clean). Without httrack, the three versions are tied: clean 81/144, typo 81/144, braindump 82/144.
 
-The same few borderline tasks flip in both noisy versions, which looks like run-to-run variance rather than an effect of the prompt.
-
-**Effort: brain-dump prompts make the agent do more work.** All numbers below are paired by task; the 95% CI is from a bootstrap over tasks.
+**Effort: brain-dump prompts make the agent work much harder. Typos don't change effort.** Below is the change vs clean, with a 95% CI that resamples whole repos.
 
 | Metric | typo vs clean | braindump vs clean |
 |---|---|---|
-| Output tokens | +14% (CI −1% to +29%), more on 61/100 tasks | **+40% (CI +22% to +62%), more on 88/100 tasks**, p < 1e-9 |
-| Cost | +6% (CI −0% to +14%) | **+17% (CI +10% to +27%)**, p < 1e-6 |
-| Turns | +8% (CI −2% to +18%) | **+21% (CI +10% to +35%)**, p < 1e-3 |
+| Output tokens | −6% [−15%, +4%] | **+43% [+19%, +70%]**, more on 135/174 tasks |
+| Cost | −5% [−10%, +1%] | **+34% [+14%, +56%]** |
+| Turns | −5% [−14%, +5%] | **+28% [+8%, +49%]** |
+| Tool calls | −5% [−13%, +3%] | **+32% [+11%, +54%]** |
 
-How confident to be in each finding:
-- **Brain dumps increase output tokens:** the direction is very robust. The agent wrote more on 88 of 100 tasks, and this holds in both repos. How big the increase is remains uncertain (+22% to +62%), because a few tasks account for much of the extra (the top 5 tasks contribute 43% of it).
-- **Typos:** the evidence is suggestive, not conclusive. The direction is consistent, but the confidence intervals touch zero.
-- **The brain-dump effect has two possible causes:** the "messiness" itself, or the fact that brain dumps are about 1.5× longer and more conversational. This setup doesn't tell those two apart.
-
-One notable failure mode: a brain dump that ended with "what do you think?" led the agent to review the proposal and change no code (`astropy__astropy-13398`).
+**Takeaways:**
+- **Typos:** don't matter for this agent, for either success or cost.
+- **Rambling voice-style prompts:** succeed just as often, but cost about a third more.
+- **Failure mode:** occasionally a rambling ending such as "what do you think?" leads the agent to give advice instead of code (e.g. `JasperFx__wolverine-3456`).
 
 ## Limitations
 
-- One model, one agent harness, and one run per task per version.
-- The first 100 tasks are mostly django and relatively easy: clean runs already solve 85%.
-- The typos are mild ("here and there"), and code is never corrupted.
-- Costs are Claude Code's estimates at list prices.
+- One model, one agent harness, and one run per task per version. Accuracy differences smaller than about 10 points can't be ruled out.
+- The noise is synthetic: an LLM writes the brain dumps, so they are cleaner than real speech and never drop facts.
+- 49 of the 223 tasks failed their official-fix check in our environment (tests that never run, kernel-level or external-service tests, flaky tests) and were dropped. Most come from a few repos: duckdb 12, obscura 11, gleam 7, btrace 5, lance 4. Large repos are therefore somewhat under-represented.
+
+## Environment fixes needed to grade faithfully on Modal
+
+These are all in `spelleval/modal_backend.py` and `spelleval/repatch.py`:
+- **`vm` sandbox runtime:** the default gVisor runtime has no IPv6 loopback, which hundreds of network tests need.
+- **A static subreaper process:** cleans up orphaned processes the way Docker's PID 1 does, which process-watchdog tests need.
+- **NuGet vulnerability audit disabled:** advisories published after a task was built would otherwise turn into .NET build errors.
+- **Per-task network mode:** grade online, or offline if the official fix only passes offline. All three versions of a task use the same mode.
+- **Long commands run detached and polled:** Modal drops exec streams held open through long builds.
+- **Build output removed from patches:** repos with un-gitignored build directories leaked binaries and logs into the agent's diff. New source files the agent created are kept.
 
 ## Reproduce
 
-Requires Docker, `uv`, and the Claude Code CLI. The model calls go through an Anthropic-compatible endpoint, configured in `spelleval/run_agent.py` and `spelleval/braindump.py`.
+Requires `uv`, Docker (only for the local backend) and Modal. The model endpoint is read from `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`), either in the environment or in a gitignored `.env`.
 
 ```bash
 uv sync
-uv run python -m spelleval.variants --n 100        # build the three prompt versions
-uv run python -m spelleval.run_agent --workers 1   # run the agent (x86 images; slow on Apple Silicon)
-uv run python -m spelleval.grade --workers 1       # SWE-bench grading -> results/summary.md
-uv run python -m spelleval.cleanup --yes           # delete the SWE-bench images (~48 GB)
+uv run python -m spelleval.tasks --n 1000 --max-per-repo 1000  # all eligible tasks -> data/tasks.jsonl
+uv run python -m spelleval.variants                            # clean / typo / braindump prompts
+uv run python -m spelleval.pipeline --backend modal --workers 24
+uv run python -m spelleval.analyze                             # -> results/summary.md
 ```
 
-Outputs:
-- `results/per_task.csv`: per-run metrics
-- `results/<version>.<version>.json`: harness reports
-- `results/preds_*.jsonl`: the agent patches
+The Linux Claude Code binaries (`vendor/claude-linux/`) and the subreaper (`vendor/tools/`, built from `vendor_src/subreaper.c`) are not committed. See `spelleval/run_agent.py` and `spelleval/modal_backend.py` for how they are fetched and mounted.

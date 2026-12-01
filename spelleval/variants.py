@@ -1,7 +1,9 @@
-"""Build clean / typo / braindump variants for the first N SWE-bench Verified tasks.
+"""Build clean / typo / braindump variants for every task in data/tasks.jsonl.
 
-Usage: uv run python -m spelleval.variants --n 30 [--only ID ...]
+Usage: uv run python -m spelleval.variants [--only ID ...] [--rebuild]
 Writes data/variants.jsonl: one row per (instance_id, condition) with the prompt text.
+Existing tasks are kept unless --rebuild: brain dumps are not deterministic, so
+regenerating would invalidate runs already made with the old prompt.
 """
 
 import argparse
@@ -10,17 +12,11 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from datasets import load_dataset
-
 from spelleval.braindump import brain_dump
 from spelleval.typos import add_typos
 
+TASKS = Path("data/tasks.jsonl")
 OUT = Path("data/variants.jsonl")
-
-
-def load_tasks(n: int) -> list[dict]:
-    ds = load_dataset("SWE-bench/SWE-bench_Verified", split="test")
-    return [dict(r) for r in ds.select(range(n))]
 
 
 def build(task: dict) -> list[dict]:
@@ -38,17 +34,18 @@ def build(task: dict) -> list[dict]:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=30)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--rebuild", action="store_true", help="regenerate tasks already in the file")
     args = ap.parse_args()
-    existing = [json.loads(l) for l in OUT.read_text().splitlines()] if OUT.exists() else []
-    tasks = load_tasks(args.n)
+    tasks = [json.loads(l) for l in TASKS.read_text().splitlines()]
+    sampled = {t["instance_id"] for t in tasks}
     if args.only:
         tasks = [t for t in tasks if t["instance_id"] in args.only]
-    redo = {t["instance_id"] for t in tasks} if args.rebuild else set()
-    # Brain dumps are not deterministic: keep existing variants so finished runs stay valid.
-    kept = [r for r in existing if r["instance_id"] not in redo]
+    wanted = {t["instance_id"] for t in tasks}
+    existing = [json.loads(l) for l in OUT.read_text().splitlines()] if OUT.exists() else []
+    redo = wanted if args.rebuild else set()
+    # Drop prompts for tasks no longer in the sample, and those being rebuilt.
+    kept = [r for r in existing if r["instance_id"] in sampled and r["instance_id"] not in redo]
     have = {r["instance_id"] for r in kept}
     todo = [t for t in tasks if t["instance_id"] not in have]
     with ThreadPoolExecutor(8) as pool:

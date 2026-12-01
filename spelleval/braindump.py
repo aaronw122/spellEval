@@ -4,30 +4,19 @@ An LLM does the rewrite; code-level content is then checked verbatim and the rew
 is retried with the missing items listed if anything was lost or altered.
 """
 
-import os
 import re
-from pathlib import Path
 
 import anthropic
 from anthropic.types import MessageParam
 
+from spelleval.llm import endpoint_env
 from spelleval.protect import CODE_TOKEN, FENCE, code_chunks
 
 MODEL = "claude-sonnet-5-5"
 
-# Aaron's own dictated prompts from software projects, lightly trimmed.
+# A real dictated prompt from a software project, used as the style example.
 STYLE_EXAMPLES = """\
 I think something more like so we can give one thread like authoritative state authoritative control over the state. So if a client is saying hey change change this, we are able to deny it if it's incorrect.
-
-Okay, and instead in our scenario we are just Why are we only taking the focused windows subtree? Because the implication is that that's the only one that changes or what? like it seems like we could just take the full accessibility tree still and then parse it from there. And in storage, just store less. I I don't know. What do you think?
-
-Okay, yeah, that doesn't make sense. I mean, obviously there are other things that we would want to check, like are we checking the song former cache? Because clearly we don't want to be re-downloading if the song former cache is available as well, like the analysis.
-
-Okay, so can you cleanly break down like what percent what everything in the pie chart of the 10 gigabytes is storage, what all takes up for a minute. Like, is it majority the AX layer? I mean, 50 megabytes a day is a lot, but the last 14 days that's like seven hundred and fifty megabytes total. That still doesn't get us to the full, you know, ten gigs that we're using right now.
-
-Okay, I'm also realizing that we might not want to limit it to just the tree because if you're sticking something on the tree and then if it's slightly off for another client it won't look right. I'm a little worried that that might happen since we do have that you know 10 centimeter error rate more or less. What do you think?
-
-Should we just start with cloning the tool like for like, and then once we finish that, remove video. Or actually, I imagine removing video makes it much simpler, so maybe just clone yeah, just clone all other aspects of it other than video for now.
 """
 
 SYSTEM = f"""\
@@ -67,15 +56,12 @@ you think" alongside the ask.
 
 
 def _client() -> anthropic.Anthropic:
-    key = os.environ.get("MINT_API") or _env_file_key()
-    return anthropic.Anthropic(base_url="https://api.tokenparty.net", api_key=key)
-
-
-def _env_file_key() -> str:
-    for line in (Path.home() / ".env").read_text().splitlines():
-        if line.startswith("MINT_API="):
-            return line.split("=", 1)[1].strip().strip("\"'")
-    raise RuntimeError("MINT_API not set and not found in ~/.env")
+    env = endpoint_env()
+    return anthropic.Anthropic(
+        base_url=env.get("ANTHROPIC_BASE_URL"),
+        api_key=env.get("ANTHROPIC_API_KEY"),
+        auth_token=env.get("ANTHROPIC_AUTH_TOKEN"),
+    )
 
 
 def required_items(text: str) -> list[str]:
@@ -84,6 +70,8 @@ def required_items(text: str) -> list[str]:
     items = code_chunks(text)
     prose = FENCE.sub("", text)
     items += [t.strip(".,;:!?\"'()") for t in CODE_TOKEN.findall(prose)]
+    # Markdown emphasis like "**Expected" is formatting, not code; speech drops it.
+    items = [i for i in items if not i.strip("*_").isalpha()]
     return sorted({i for i in items if len(i) > 1})
 
 

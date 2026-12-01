@@ -1,8 +1,8 @@
 """Remove the SWE-bench Docker images and leftover eval containers to reclaim disk.
 
-Only touches images under swebench/sweb.eval.* and containers named sbx-* (agent runs)
-or sweb.eval.* (grader). Results in runs/ and results/ are kept; re-grading later just
-re-pulls the images.
+Only touches images under swebench/sweb.eval.* (SWE-bench) or starryzhang/sweb.eval.*
+(SWE-bench-Live), and containers named sbx-* (agent runs) or sweb.eval.* (grader).
+Results are kept; re-grading later just re-pulls the images.
 
 Usage:
   uv run python -m spelleval.cleanup         # dry run: list what would be removed
@@ -29,7 +29,7 @@ def main():
     ]
     images = [
         i for i in lines("docker", "images", "--format", "{{.Repository}}:{{.Tag}}")
-        if i.startswith("swebench/sweb.eval.")
+        if i.startswith(("swebench/sweb.eval.", "starryzhang/sweb.eval."))
     ]
     running = lines("docker", "ps", "--format", "{{.Names}}")
     busy = [c for c in containers if c in running]

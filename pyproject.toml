@@ -6,5 +6,6 @@ requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.6.0",
     "datasets>=5.1.0",
+    "modal>=1.6.3",
     "swebench>=5.0.2",
 ]
