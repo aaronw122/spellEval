@@ -6,7 +6,7 @@ well, after some extensive testing, turns out there is no discernible difference
 
 ## Results
 
-Claude Code (`claude-sonnet-5-5`) on 174 [SWE-bench-Live](https://swe-bench-live.github.io/) tasks: real GitHub issues from 49 repos (Rust, Java, C, C++, C#, JS), all created after the model's training cutoff. Each issue was given three ways: the original text, a version with realistic typos, and a rambling voice-dictation rewrite.
+Claude Code (`claude-sonnet-5-5`) on 174 [SWE-bench-Live](https://swe-bench-live.github.io/) tasks: real GitHub issues from 49 repos (Rust, Java, C, C++, C#, JS), **all created after the model's training cutoff**. Each issue was given three ways: the original text, a version with realistic typos, and a rambling voice-dictation rewrite.
 
 | Prompt | Solved | Total $ | Mean turns | Mean output tokens |
 |---|---|---|---|---|
